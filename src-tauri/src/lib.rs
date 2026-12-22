@@ -6,6 +6,7 @@ use std::{
     path::Path,
     process::Command,
     sync::{Mutex, OnceLock},
+    time::{SystemTime, UNIX_EPOCH},
 };
 use sysinfo::{Pid, Process, ProcessesToUpdate, System};
 
@@ -646,15 +647,10 @@ fn stop_codex_gui_processes() -> Result<Option<std::path::PathBuf>, String> {
 }
 
 fn confirm_active_account(selector: &str, cli_path: Option<String>) -> Result<(), String> {
+    let help = load_cli_help(cli_path.clone())?;
     for _ in 0..15 {
-        let result = ensure_success(
-            "Checking the active account",
-            execute_codex_auth(
-                &["list".to_string(), "--skip-api".to_string()],
-                cli_path.clone(),
-            )?,
-        )?;
-        if parse_list_output(&result.stdout)
+        if load_accounts(Some("skip-api"), &help, cli_path.clone())?
+            .0
             .iter()
             .any(|account| account.is_active && account.selector.eq_ignore_ascii_case(selector))
         {
@@ -961,6 +957,157 @@ fn parse_list_output(output: &str) -> Vec<CliAccountOverview> {
     accounts
 }
 
+#[derive(Deserialize)]
+struct JsonAccountList {
+    schema_version: u32,
+    accounts: Vec<JsonAccount>,
+}
+
+#[derive(Deserialize)]
+struct JsonAccount {
+    number: u64,
+    email: Option<String>,
+    alias: Option<String>,
+    account_name: Option<String>,
+    plan: Option<String>,
+    active: bool,
+    last_used_at: Option<u64>,
+    usage: Option<JsonAccountUsage>,
+}
+
+#[derive(Deserialize)]
+struct JsonAccountUsage {
+    primary: Option<JsonUsageWindow>,
+    secondary: Option<JsonUsageWindow>,
+}
+
+#[derive(Deserialize)]
+struct JsonUsageWindow {
+    used_percent: f64,
+    resets_at: Option<u64>,
+}
+
+fn compact_duration(seconds: u64) -> String {
+    match seconds {
+        0..=59 => "<1m".to_string(),
+        60..=3599 => format!("{}m", seconds / 60),
+        3600..=86399 => format!("{}h", seconds / 3600),
+        _ => format!("{}d", seconds / 86400),
+    }
+}
+
+fn format_usage_window(window: Option<&JsonUsageWindow>, now: u64) -> String {
+    let Some(window) = window else {
+        return "-".to_string();
+    };
+    let remaining = 100.0 - window.used_percent.clamp(0.0, 100.0);
+    match window.resets_at.filter(|&timestamp| timestamp > 0) {
+        Some(timestamp) if timestamp > now => format!(
+            "{remaining:.0}% (resets in {})",
+            compact_duration(timestamp - now)
+        ),
+        Some(_) => "100%".to_string(),
+        None => format!("{remaining:.0}%"),
+    }
+}
+
+fn parse_json_list(output: &str, now: u64) -> Result<Vec<CliAccountOverview>, String> {
+    let list: JsonAccountList = serde_json::from_str(output)
+        .map_err(|error| format!("Could not read the codex-auth account list: {error}"))?;
+    if list.schema_version != 1 {
+        return Err(format!(
+            "Unsupported codex-auth account list schema version {}.",
+            list.schema_version
+        ));
+    }
+
+    Ok(list
+        .accounts
+        .into_iter()
+        .map(|account| {
+            let index = account.number.to_string();
+            let email = account.email.filter(|value| !value.trim().is_empty());
+            let alias = account.alias.filter(|value| !value.trim().is_empty());
+            let selector = alias
+                .as_ref()
+                .or(email.as_ref())
+                .cloned()
+                .unwrap_or_else(|| index.clone());
+            let label = alias
+                .or_else(|| email.clone())
+                .or(account.account_name)
+                .unwrap_or_else(|| format!("Account {index}"));
+            let plan = account
+                .plan
+                .filter(|value| !value.is_empty())
+                .unwrap_or_else(|| "unknown".to_string());
+            let last_activity = match account.last_used_at.filter(|&timestamp| timestamp > 0) {
+                Some(timestamp) if now.saturating_sub(timestamp) < 60 => "Now".to_string(),
+                Some(timestamp) => format!("{} ago", compact_duration(now - timestamp)),
+                None => "-".to_string(),
+            };
+            let usage = account.usage.as_ref();
+            CliAccountOverview {
+                index,
+                label,
+                email,
+                selector,
+                plan,
+                usage_5h: format_usage_window(usage.and_then(|usage| usage.primary.as_ref()), now),
+                usage_weekly: format_usage_window(
+                    usage.and_then(|usage| usage.secondary.as_ref()),
+                    now,
+                ),
+                last_activity,
+                is_active: account.active,
+            }
+        })
+        .collect())
+}
+
+fn supports_json_list(help: &str) -> bool {
+    help.lines().any(|line| {
+        let mut words = line.split_whitespace();
+        words.next() == Some("list") && words.any(|word| word == "[--json]")
+    })
+}
+
+fn load_cli_help(cli_path: Option<String>) -> Result<String, String> {
+    ensure_success(
+        "Loading codex-auth help",
+        execute_codex_auth(&[String::from("--help")], cli_path)?,
+    )
+    .map(|result| result.stdout)
+}
+
+fn load_accounts(
+    refresh_mode: Option<&str>,
+    help: &str,
+    cli_path: Option<String>,
+) -> Result<(Vec<CliAccountOverview>, String), String> {
+    let json = supports_json_list(help);
+    let mut args = vec![String::from("list")];
+    push_refresh_mode(&mut args, refresh_mode.map(str::to_owned));
+    if json {
+        args.push(String::from("--json"));
+    }
+    let output = ensure_success(
+        "Loading codex-auth accounts",
+        execute_codex_auth(&args, cli_path)?,
+    )?
+    .stdout;
+    let accounts = if json {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        parse_json_list(&output, now)?
+    } else {
+        parse_list_output(&output)
+    };
+    Ok((accounts, output))
+}
+
 fn parse_supported_commands(help_output: &str) -> Vec<String> {
     let mut commands = Vec::new();
     let mut in_commands = false;
@@ -1006,18 +1153,20 @@ fn refresh_mode_label(refresh_mode: Option<&str>) -> String {
     }
 }
 
-fn status_overview_from_list(list_output: &str, refresh_mode: Option<&str>) -> CliStatusOverview {
-    let active_account = parse_list_output(list_output)
-        .into_iter()
-        .find(|account| account.is_active);
-    let account_mode = active_account
-        .as_ref()
+fn status_overview_from_list(
+    accounts: &[CliAccountOverview],
+    list_output: &str,
+    refresh_mode: Option<&str>,
+) -> CliStatusOverview {
+    let account_mode = accounts
+        .iter()
+        .find(|account| account.is_active)
         .map(|account| account.label.clone())
         .unwrap_or_else(|| "none".to_string());
 
     CliStatusOverview {
         auto_switch_enabled: false,
-        auto_switch_label: "Not supported by codex-auth 0.3".to_string(),
+        auto_switch_label: "Unavailable".to_string(),
         service_status: "ready".to_string(),
         threshold_5h_percent: None,
         threshold_weekly_percent: None,
@@ -1081,18 +1230,10 @@ async fn get_cli_overview(
             "Loading codex-auth version",
             execute_codex_auth(&[String::from("--version")], cli_path.clone())?,
         )?;
-        let help_result = ensure_success(
-            "Loading codex-auth help",
-            execute_codex_auth(&[String::from("--help")], cli_path.clone())?,
-        )?;
-        let supported_commands = parse_supported_commands(&help_result.stdout);
-
-        let mut list_args = vec![String::from("list")];
-        push_refresh_mode(&mut list_args, refresh_mode.clone());
-        let list_result = ensure_success(
-            "Loading codex-auth accounts",
-            execute_codex_auth(&list_args, cli_path.clone())?,
-        )?;
+        let help = load_cli_help(cli_path.clone())?;
+        let supported_commands = parse_supported_commands(&help);
+        let (accounts, list_output) =
+            load_accounts(refresh_mode.as_deref(), &help, cli_path.clone())?;
         let status = if supported_commands.iter().any(|command| command == "status") {
             let status_result = ensure_success(
                 "Loading codex-auth status",
@@ -1100,16 +1241,16 @@ async fn get_cli_overview(
             )?;
             parse_status_output(&status_result.stdout)
         } else {
-            status_overview_from_list(&list_result.stdout, refresh_mode.as_deref())
+            status_overview_from_list(&accounts, &list_output, refresh_mode.as_deref())
         };
 
         Ok(CliOverview {
             version: version_result.stdout.trim().to_string(),
             cli_path: invocation.display_path,
             status,
-            accounts: parse_list_output(&list_result.stdout),
+            accounts,
             supported_commands,
-            raw_help: help_result.stdout,
+            raw_help: help,
         })
     })
     .await
@@ -1167,6 +1308,17 @@ async fn remove_accounts(
 
         if selectors.is_empty() {
             return Err("Select at least one account to remove.".to_string());
+        }
+
+        // Resolve display numbers against the same list before removing any rows.
+        if selectors
+            .iter()
+            .any(|selector| selector.parse::<u64>().is_ok())
+        {
+            let mut args = vec![String::from("remove")];
+            push_refresh_mode(&mut args, refresh_mode);
+            args.extend(selectors);
+            return ensure_success("Removing accounts", execute_codex_auth(&args, cli_path)?);
         }
 
         let mut stdout_chunks = Vec::new();
@@ -1424,8 +1576,9 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_codex_gui_process_name_and_path, parse_list_output, parse_raw_command,
+        is_codex_gui_process_name_and_path, parse_json_list, parse_list_output, parse_raw_command,
         parse_status_output, parse_supported_commands, status_overview_from_list,
+        supports_json_list,
     };
 
     #[test]
@@ -1485,6 +1638,46 @@ mod tests {
     }
 
     #[test]
+    fn parses_v4_json_inventory() {
+        assert!(supports_json_list(
+            "Commands:\n  list [--live] [--active] [--api|--skip-api] [--json]\n"
+        ));
+        assert!(!supports_json_list(
+            "Commands:\n  list [--live] [--api|--skip-api]\n"
+        ));
+        let accounts = parse_json_list(
+            r#"{
+                "schema_version": 1,
+                "accounts": [
+                    {
+                        "number": 1, "email": "one@example.com", "alias": "Work",
+                        "plan": "plus", "active": true, "last_used_at": 1000,
+                        "usage": {
+                            "primary": { "used_percent": 8, "resets_at": 1600 },
+                            "secondary": { "used_percent": 75, "resets_at": 900 }
+                        }
+                    },
+                    { "number": 2, "active": false, "usage": null }
+                ]
+            }"#,
+            1000,
+        )
+        .expect("valid account list");
+        assert_eq!(accounts.len(), 2);
+        assert_eq!(accounts[0].index, "1");
+        assert_eq!(accounts[0].label, "Work");
+        assert_eq!(accounts[0].selector, "Work");
+        assert_eq!(accounts[0].email.as_deref(), Some("one@example.com"));
+        assert!(accounts[0].is_active);
+        assert_eq!(accounts[0].usage_5h, "92% (resets in 10m)");
+        assert_eq!(accounts[0].usage_weekly, "100%");
+        assert_eq!(accounts[0].last_activity, "Now");
+        assert_eq!(accounts[1].selector, "2");
+        assert_eq!(accounts[1].usage_weekly, "-");
+        assert_eq!(accounts[1].last_activity, "-");
+    }
+
+    #[test]
     fn parses_v3_supported_commands() {
         let parsed = parse_supported_commands(
             "codex-auth 0.3.0-alpha.10\n\nCommands:\n  --help, -h\n      Show this help\n  list [--live] [--active] [--api|--skip-api]\n      List available accounts\n  config\n      Manage configuration\n\nNotes:\n  Run help.\n",
@@ -1502,13 +1695,13 @@ mod tests {
 
     #[test]
     fn derives_v3_status_from_list_output() {
-        let parsed = status_overview_from_list(
+        let output =
             "     ACCOUNT                    PLAN  5H           WEEKLY       LAST ACTIVITY\n\
 -----------------------------------------------------------------------------\n\
   01 first@example.com          Plus  100%         100%         9d ago\n\
-* 02 active@example.com         Plus  36% (20:32)  35% (18:19)  Now\n",
-            Some("skip-api"),
-        );
+* 02 active@example.com         Plus  36% (20:32)  35% (18:19)  Now\n";
+        let parsed =
+            status_overview_from_list(&parse_list_output(output), output, Some("skip-api"));
 
         assert_eq!(parsed.service_status, "ready");
         assert_eq!(parsed.usage_mode, "local");

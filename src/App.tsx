@@ -384,8 +384,14 @@ function App() {
               <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
                 {overviewQuery.isLoading ? (
                   <CompactEmptyState text="Loading account inventory..." />
+                ) : overviewQuery.isError && !overviewQuery.data ? (
+                  <p role="alert" className="whitespace-pre-wrap break-words p-2 text-xs">
+                    {errorMessage(overviewQuery.error, 'Could not load accounts.')}
+                  </p>
                 ) : filteredAccounts.length === 0 ? (
-                  <CompactEmptyState text="No accounts match the current filter." />
+                  <CompactEmptyState
+                    text={accounts.length === 0 ? 'No saved accounts.' : 'No accounts match the current filter.'}
+                  />
                 ) : (
                   filteredAccounts.map((account) => (
                     <AccountItem
