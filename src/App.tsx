@@ -1,883 +1,320 @@
-import {
-  ArrowRightLeft,
-  Bot,
-  BrushCleaning,
-  FolderInput,
-  LogIn,
-  Play,
-  Power,
-  RefreshCw,
-  RotateCw,
-  ShieldCheck,
-  TerminalSquare,
-  Trash2,
-} from 'lucide-react'
-import { useDeferredValue, useEffect, useState, useTransition } from 'react'
-import { useQuery, useQueryClient } from '@tanstack/react-query'
+import { useEffect, useState } from 'react'
+import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { ArrowRightLeft, Check, CircleStop, Globe, KeyRound, Play, Plus, RefreshCw, RotateCw, Search, Settings, SquareTerminal, Trash2, Users } from 'lucide-react'
 import { toast } from 'sonner'
-
-import { Badge } from '@/components/ui/badge'
+import ConfirmAction from '@/components/ConfirmAction'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
+import { Card, CardTitle } from '@/components/ui/card'
 import { Input } from '@/components/ui/input'
-import { Select } from '@/components/ui/select'
-import { Separator } from '@/components/ui/separator'
+import { Label } from '@/components/ui/label'
+import { NativeSelect } from '@/components/ui/native-select'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Textarea } from '@/components/ui/textarea'
-import {
-  cleanAccounts,
-  getCliOverview,
-  openRepository,
-  removeAccounts,
-  restartCodexGui,
-  runImport,
-  runRawCommand,
-  startLogin,
-  startCodexGui,
-  stopCodexGui,
-  switchAccount,
-  switchAccountAndRelaunch,
-  type CliAccountOverview,
-  type CliCommandResult,
-  type ImportMode,
-  type RefreshMode,
-} from '@/lib/codex-auth'
-import { cn } from '@/lib/utils'
+import * as cli from '@/lib/codex-auth'
 
-type PageId = 'accounts' | 'add' | 'settings' | 'console'
+const pathKey = 'codex-auth-gui:cli-path'
+const queryKey = ['codex', 'overview']
+const actionKey = ['codex', 'command']
+type Action = { title: string; run: () => Promise<cli.CliCommandResult | void> }
+type Run = (title: string, operation: Action['run']) => void
+type Entry = { title: string; output: string; failed: boolean }
+const message = (error: unknown) => error instanceof Error ? error.message : String(error)
 
-type CommandLogEntry = {
-  id: number
-  title: string
-  result: CliCommandResult
-  createdAt: string
+function currentTab() {
+  const tab = window.location.hash.slice(1)
+  return ['add', 'settings', 'console'].includes(tab) ? tab : 'accounts'
 }
 
-const refreshModeOptions: Array<{ label: string; value: RefreshMode }> = [
-  { label: 'CLI default', value: 'default' },
-  { label: 'API refresh', value: 'api' },
-  { label: 'Local refresh', value: 'skip-api' },
-]
-
-const importModeOptions: Array<{ label: string; value: ImportMode }> = [
-  { label: 'Auth file/folder', value: 'file' },
-  { label: 'CPA JSON', value: 'cpa' },
-  { label: 'Rebuild registry', value: 'purge' },
-]
-const overviewRefreshIntervalMs = 30_000
-const cliPathStorageKey = 'codex-auth-gui:cli-path'
-
-const pages: Array<{
-  id: PageId
-  label: string
-  icon: typeof ArrowRightLeft
-}> = [
-  { id: 'accounts', label: 'Accounts', icon: ArrowRightLeft },
-  { id: 'add', label: 'Add', icon: FolderInput },
-  { id: 'settings', label: 'Settings', icon: Bot },
-  { id: 'console', label: 'Console', icon: TerminalSquare },
-]
-
-function pageFromHash(hash: string): PageId {
-  const normalized = hash.replace(/^#/, '')
-  return pages.some((page) => page.id === normalized) ? (normalized as PageId) : 'accounts'
-}
-
-function App() {
-  const queryClient = useQueryClient()
-  const [, startTransition] = useTransition()
-  const [page, setPage] = useState<PageId>(() => pageFromHash(window.location.hash))
-  const [refreshMode, setRefreshMode] = useState<RefreshMode>('default')
-  const [accountFilter, setAccountFilter] = useState('')
-  const [selectedSelectors, setSelectedSelectors] = useState<string[]>([])
-  const [importMode, setImportMode] = useState<ImportMode>('file')
-  const [importPath, setImportPath] = useState('')
-  const [importAlias, setImportAlias] = useState('')
-  const [rawCommand, setRawCommand] = useState('codex-auth list')
-  const [cliPathOverride, setCliPathOverride] = useState(() => {
-    try {
-      return window.localStorage.getItem(cliPathStorageKey) ?? ''
-    } catch {
-      return ''
-    }
-  })
-  const [commandLog, setCommandLog] = useState<CommandLogEntry[]>([])
-  const [busyAction, setBusyAction] = useState<string | null>(null)
-  const cliOptions = { cliPath: cliPathOverride.trim() || undefined }
-
-  const overviewQuery = useQuery({
-    queryKey: ['overview', refreshMode, cliOptions.cliPath ?? 'auto'],
-    queryFn: () => getCliOverview(refreshMode, cliOptions),
-    refetchOnWindowFocus: false,
-    refetchInterval: overviewRefreshIntervalMs,
-    refetchIntervalInBackground: false,
-  })
-
-  const accounts = overviewQuery.data?.accounts ?? []
-  const activeAccount = accounts.find((account) => account.isActive) ?? null
-  const validSelectorSet = new Set(accounts.map((account) => account.selector))
-  const actionableSelectedSelectors = selectedSelectors.filter((selector) =>
-    validSelectorSet.has(selector),
-  )
-  const deferredFilter = useDeferredValue(accountFilter)
-  const filteredAccounts = accounts.filter((account) => {
-    const query = deferredFilter.trim().toLowerCase()
-    if (!query) {
-      return true
-    }
-
-    return [account.label, account.email, account.selector, account.plan]
-      .filter(Boolean)
-      .some((value) => value?.toLowerCase().includes(query))
-  })
-
-  const allVisibleSelected =
-    filteredAccounts.length > 0 &&
-    filteredAccounts.every((account) => actionableSelectedSelectors.includes(account.selector))
-
-  async function refreshOverview() {
-    await queryClient.invalidateQueries({ queryKey: ['overview'] })
-  }
-
-  function appendLog(title: string, result: CliCommandResult) {
-    startTransition(() => {
-      setCommandLog((current) => [
-        {
-          id: Date.now(),
-          title,
-          result,
-          createdAt: new Date().toISOString(),
-        },
-        ...current,
-      ].slice(0, 10))
-    })
-  }
-
-  async function performCommand(
-    actionKey: string,
-    title: string,
-    operation: () => Promise<CliCommandResult>,
-    options?: { refresh?: boolean; successMessage?: string },
-  ) {
-    setBusyAction(actionKey)
-    const toastId = toast.loading(title)
-
-    try {
-      const result = await operation()
-      appendLog(title, result)
-
-      if (options?.refresh ?? true) {
-        await refreshOverview()
-      }
-
-      const message =
-        result.ok && options?.successMessage
-          ? options.successMessage
-          : preferredResultMessage(result, `${title} completed successfully.`)
-
-      if (result.ok) {
-        toast.success(message, { id: toastId })
-      } else {
-        toast.error(message, { id: toastId })
-      }
-    } catch (error) {
-      const message = errorMessage(error, `${title} failed.`)
-      toast.error(message, { id: toastId })
-    } finally {
-      setBusyAction(null)
-    }
-  }
-
-  async function performAppAction(actionKey: string, title: string, operation: () => Promise<void>) {
-    setBusyAction(actionKey)
-    const toastId = toast.loading(title)
-    try {
-      await operation()
-      toast.success(`${title} complete.`, { id: toastId })
-    } catch (error) {
-      toast.error(errorMessage(error, `${title} failed.`), { id: toastId })
-    } finally {
-      setBusyAction(null)
-    }
-  }
-
-  function toggleSelection(selector: string) {
-    setSelectedSelectors((current) =>
-      current.includes(selector)
-        ? current.filter((item) => item !== selector)
-        : [...current, selector],
-    )
-  }
-
-  function toggleVisibleSelection() {
-    const visibleSelectors = filteredAccounts.map((account) => account.selector)
-    setSelectedSelectors((current) => {
-      if (allVisibleSelected) {
-        return current.filter((selector) => !visibleSelectors.includes(selector))
-      }
-
-      return Array.from(new Set([...current, ...visibleSelectors]))
-    })
-  }
-
-  const currentUsage5h = activeAccount?.usage5h ?? 'n/a'
-  const currentUsageWeekly = activeAccount?.usageWeekly ?? 'n/a'
-
+export default function App() {
+  const client = useQueryClient()
+  const [path, setPath] = useState(() => localStorage.getItem(pathKey) ?? '')
+  const [mode, setMode] = useState<cli.RefreshMode>('default')
+  const [log, setLog] = useState<Entry[]>([])
+  const [tab, setTab] = useState(currentTab)
   useEffect(() => {
-    const nextHash = `#${page}`
-    if (window.location.hash !== nextHash) {
-      window.history.replaceState(null, '', nextHash)
-    }
-  }, [page])
-
-  useEffect(() => {
-    const onHashChange = () => {
-      setPage(pageFromHash(window.location.hash))
-    }
-
-    window.addEventListener('hashchange', onHashChange)
-    return () => window.removeEventListener('hashchange', onHashChange)
+    const readTab = () => setTab(currentTab())
+    window.addEventListener('hashchange', readTab)
+    return () => window.removeEventListener('hashchange', readTab)
   }, [])
+  function navigate(next: string) {
+    window.location.hash = next
+    setTab(next)
+  }
+  const options = { cliPath: path }
+  const busy = useIsMutating({ mutationKey: actionKey }) > 0
+  const overview = useQuery({
+    queryKey: [...queryKey, path, mode],
+    queryFn: () => cli.getCliOverview(mode, options),
+    refetchInterval: busy ? false : 30_000,
+    refetchOnWindowFocus: false,
+  })
+  const { data } = overview
+  const accounts = data?.accounts ?? []
+  const active = accounts.find(account => account.isActive)
+  const action = useMutation({
+    mutationKey: actionKey,
+    mutationFn: async ({ run }: Action) => {
+      const result = await run()
+      if (result && !result.ok) throw new Error(result.stderr || result.stdout || 'Command failed')
+      return result
+    },
+    onMutate: ({ title }) => toast.loading(title),
+    onSuccess: (result, { title }, id) => {
+      const output = result ? [result.stdout, result.stderr].filter(Boolean).join('\n').trim() : ''
+      setLog(entries => [{ title: result?.commandDisplay || title, output: output || 'Done', failed: false }, ...entries].slice(0, 10))
+      toast.success(title + ' completed', { id })
+    },
+    onError: (error, { title }, id) => {
+      setLog(entries => [{ title, output: message(error), failed: true }, ...entries].slice(0, 10))
+      toast.error(message(error), { id })
+    },
+    onSettled: () => client.invalidateQueries({ queryKey }),
+  })
+  const run: Run = (title, operation) => {
+    if (!client.isMutating({ mutationKey: actionKey })) action.mutate({ title, run: operation })
+  }
 
-  useEffect(() => {
-    try {
-      const normalizedPath = cliPathOverride.trim()
-      if (normalizedPath) {
-        window.localStorage.setItem(cliPathStorageKey, normalizedPath)
-      } else {
-        window.localStorage.removeItem(cliPathStorageKey)
-      }
-    } catch {
-      // localStorage can be unavailable in restricted webviews.
-    }
-  }, [cliPathOverride])
-
-  return (
-    <main className="min-h-screen bg-[var(--background)] p-2.5 text-[var(--foreground)]">
-      <div className="flex min-h-[calc(100vh-1.25rem)] w-full flex-col">
-        <header className="space-y-2 border-b border-[var(--border)] px-3 py-2.5">
-          <div className="flex items-start justify-between gap-2">
-            <div className="min-w-0">
-              <p className="truncate text-sm font-semibold">
-                {activeAccount?.label ?? 'No active account'}
-              </p>
-              <p className="truncate text-[11px] text-[var(--muted-foreground)]">
-                {activeAccount?.email ?? overviewQuery.data?.cliPath ?? 'Waiting for codex-auth'}
-              </p>
-            </div>
-            <div className="flex gap-1">
-              <Button size="sm" variant="outline" className="h-8 px-2" title="Open GitHub repository" aria-label="Open GitHub repository" onClick={() => void openRepository().catch((error) => toast.error(errorMessage(error, 'Could not open GitHub.')))}>
-                <GithubIcon />
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                className="h-8 px-2"
-                title="Refresh accounts"
-                aria-label="Refresh accounts"
-                disabled={overviewQuery.isFetching || !!busyAction}
-                onClick={() => void refreshOverview()}
-              >
-                <RefreshCw className={cn('size-4', overviewQuery.isFetching && 'animate-spin')} />
-              </Button>
-            </div>
-          </div>
-
-          <div className="grid grid-cols-[1fr_1fr_0.8fr_auto] gap-1.5">
-            <MetricTile label="5h" value={currentUsage5h} wrapValue />
-            <MetricTile label="Weekly" value={currentUsageWeekly} wrapValue />
-            <MetricTile
-              label="Mode"
-              value={overviewQuery.data?.status.usageMode ?? 'unknown'}
-            />
-            <MetricTile label="Accounts" value={String(accounts.length)} />
-          </div>
-
-          <div className="grid grid-cols-3 gap-1.5">
-            <Button size="sm" variant="outline" className="h-full min-h-12 flex-col gap-0.5 text-[10px]" disabled={!!busyAction} onClick={() => void performAppAction('stop-codex', 'Stopping Codex GUI', stopCodexGui)}>
-              <Power className="size-4" />
-              Stop Codex
-            </Button>
-            <Button size="sm" variant="outline" className="h-full min-h-12 flex-col gap-0.5 text-[10px]" disabled={!!busyAction} onClick={() => void performAppAction('start-codex', 'Launching Codex GUI', startCodexGui)}>
-              <Play className="size-4" />
-              Launch Codex
-            </Button>
-            <Button size="sm" variant="outline" className="h-full min-h-12 flex-col gap-0.5 text-[10px]" disabled={!!busyAction} onClick={() => void performAppAction('restart-codex', 'Restarting Codex GUI', restartCodexGui)}>
-              <RotateCw className="size-4" />
-              Restart Codex
-            </Button>
-          </div>
-
-          <div className="flex items-center gap-2">
-            <Select
-              className="h-8 min-w-0 flex-1 text-xs"
-              value={refreshMode}
-              onChange={(event) => setRefreshMode(event.target.value as RefreshMode)}
-            >
-              {refreshModeOptions.map((option) => (
-                <option key={option.value} value={option.value}>
-                  {option.label}
-                </option>
-              ))}
-            </Select>
-            <span className="truncate text-[10px] text-[var(--muted-foreground)]">
-              Auto refresh {Math.round(overviewRefreshIntervalMs / 1000)}s / {busyAction ? busyAction : 'ready'}
-            </span>
-          </div>
-        </header>
-
-        <nav className="grid grid-cols-4 gap-1 border-b border-[var(--border)] px-2 py-2">
-          {pages.map((item) => {
-            const Icon = item.icon
-
-            return (
-              <button
-                key={item.id}
-                type="button"
-                onClick={() => setPage(item.id)}
-                className={cn(
-                  'flex flex-col items-center gap-1 rounded-lg px-2 py-1.5 text-[11px] font-medium transition',
-                  page === item.id
-                    ? 'bg-[var(--accent)] text-[var(--foreground)]'
-                    : 'text-[var(--muted-foreground)] hover:bg-[var(--muted)]',
-                )}
-              >
-                <Icon className="size-4" />
-                <span>{item.label}</span>
-              </button>
-            )
-          })}
-        </nav>
-
-        <section className="min-h-0 flex-1 px-3 py-2">
-          {page === 'accounts' ? (
-            <div className="flex h-full min-h-0 flex-col gap-2">
-              <div className="flex items-center justify-between gap-2">
-                <SectionTitle
-                  title="Accounts"
-                  help="Live output from codex-auth list. Filter, switch, and remove accounts without opening the terminal."
-                />
-                <div className="flex gap-1.5">
-                  <Button size="sm" variant="outline" className="h-7 px-2" onClick={toggleVisibleSelection}>
-                    {allVisibleSelected ? 'Clear' : 'Pick'}
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    className="h-7 px-2"
-                    disabled={actionableSelectedSelectors.length === 0 || !!busyAction}
-                    onClick={() =>
-                      void performCommand(
-                        'remove-selected',
-                        'Removing selected accounts',
-                        () =>
-                          removeAccounts(actionableSelectedSelectors, {
-                            refreshMode,
-                            cliPath: cliOptions.cliPath,
-                          }),
-                        { successMessage: 'Selected accounts removed.' },
-                      )
-                    }
-                  >
-                    <Trash2 className="size-3.5" />
-                  </Button>
-                </div>
-              </div>
-
-              <Input
-                className="h-8 text-xs"
-                placeholder="Filter accounts"
-                value={accountFilter}
-                onChange={(event) => setAccountFilter(event.target.value)}
-              />
-
-              <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto pr-0.5">
-                {overviewQuery.isLoading ? (
-                  <CompactEmptyState text="Loading account inventory..." />
-                ) : overviewQuery.isError && !overviewQuery.data ? (
-                  <p role="alert" className="whitespace-pre-wrap break-words p-2 text-xs">
-                    {errorMessage(overviewQuery.error, 'Could not load accounts.')}
-                  </p>
-                ) : filteredAccounts.length === 0 ? (
-                  <CompactEmptyState
-                    text={accounts.length === 0 ? 'No saved accounts.' : 'No accounts match the current filter.'}
-                  />
-                ) : (
-                  filteredAccounts.map((account) => (
-                    <AccountItem
-                      key={account.selector}
-                      account={account}
-                      isSelected={actionableSelectedSelectors.includes(account.selector)}
-                      isWorking={busyAction === `switch:${account.selector}`}
-                      isRelaunching={busyAction === `relaunch:${account.selector}`}
-                      isBusy={!!busyAction}
-                      onSelect={() => toggleSelection(account.selector)}
-                      onSwitch={() =>
-                        void performCommand(
-                          `switch:${account.selector}`,
-                          `Switching to ${account.label}`,
-                          () => switchAccount(account.selector, cliOptions),
-                          { successMessage: `Switched to ${account.label}.` },
-                        )
-                      }
-                      onSwitchAndRelaunch={() =>
-                        void performCommand(
-                          `relaunch:${account.selector}`,
-                          `Switching to ${account.label} and relaunching Codex`,
-                          () => switchAccountAndRelaunch(account.selector, cliOptions),
-                          { successMessage: `Switched to ${account.label} and relaunched Codex.` },
-                        )
-                      }
-                    />
-                  ))
-                )}
-              </div>
-            </div>
-          ) : null}
-
-          {page === 'add' ? (
-            <div className="space-y-2">
-              <SectionTitle
-                title="Add Accounts"
-                help="Start browser login, device auth login, or import auth data using the same codex-auth commands as the CLI."
-              />
-
-              <div className="grid grid-cols-2 gap-2">
-                <Button
-                  size="sm"
-                  className="h-8"
-                  disabled={!!busyAction}
-                  onClick={() =>
-                    void performCommand(
-                      'login',
-                      'Starting browser login',
-                      () => startLogin(false, cliOptions),
-                      { successMessage: 'Browser login flow finished.' },
-                    )
-                  }
-                >
-                  <LogIn className="size-4" />
-                  Browser
-                </Button>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  className="h-8"
-                  disabled={!!busyAction}
-                  onClick={() =>
-                    void performCommand(
-                      'device-login',
-                      'Starting device auth login',
-                      () => startLogin(true, cliOptions),
-                      { successMessage: 'Device auth login flow finished.' },
-                    )
-                  }
-                >
-                  <ShieldCheck className="size-4" />
-                  Device
-                </Button>
-              </div>
-
-              <Separator />
-
-              <Select
-                className="h-8 text-xs"
-                value={importMode}
-                onChange={(event) => setImportMode(event.target.value as ImportMode)}
-              >
-                {importModeOptions.map((option) => (
-                  <option key={option.value} value={option.value}>
-                    {option.label}
-                  </option>
-                ))}
-              </Select>
-              <Input
-                className="h-8 text-xs"
-                placeholder={importMode === 'purge' ? 'Optional scan path' : 'File or folder path'}
-                value={importPath}
-                onChange={(event) => setImportPath(event.target.value)}
-              />
-              <Input
-                className="h-8 text-xs"
-                disabled={importMode === 'purge'}
-                placeholder="Optional alias"
-                value={importAlias}
-                onChange={(event) => setImportAlias(event.target.value)}
-              />
-              <Button
-                size="sm"
-                className="h-8"
-                disabled={!!busyAction}
-                onClick={() =>
-                  void performCommand(
-                    'import',
-                    'Running import',
-                    () =>
-                      runImport({
-                        mode: importMode,
-                        path: importPath.trim() || undefined,
-                        alias: importMode === 'purge' ? undefined : importAlias.trim() || undefined,
-                      }, cliOptions),
-                    { successMessage: 'Import completed.' },
-                  )
-                }
-              >
-                <FolderInput className="size-4" />
-                Run import
-              </Button>
-            </div>
-          ) : null}
-
-          {page === 'settings' ? (
-            <div className="space-y-2">
-              <SectionTitle
-                title="Settings"
-                help="Configure CLI detection, inspect codex-auth 0.3 status, choose refresh behavior, and run cleanup."
-              />
-
-              <div className="space-y-1.5 rounded-lg border border-[var(--border)] px-3 py-2">
-                <div className="flex items-center justify-between gap-2">
-                  <p className="text-sm font-medium">CLI path</p>
-                  <Badge variant={cliPathOverride.trim() ? 'default' : 'secondary'}>
-                    {cliPathOverride.trim() ? 'manual' : 'auto'}
-                  </Badge>
-                </div>
-                <Input
-                  className="h-8 text-xs"
-                  spellCheck={false}
-                  placeholder="Auto-detect codex-auth"
-                  value={cliPathOverride}
-                  onChange={(event) => setCliPathOverride(event.target.value)}
-                />
-                <p className="break-all text-[10px] leading-4 text-[var(--muted-foreground)]">
-                  Using {overviewQuery.data?.cliPath ?? cliOptions.cliPath ?? 'auto-detection'}
-                </p>
-                <div className="grid grid-cols-2 gap-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    className="h-8"
-                    disabled={overviewQuery.isFetching}
-                    onClick={() => void refreshOverview()}
-                  >
-                    <RefreshCw className={cn('size-4', overviewQuery.isFetching && 'animate-spin')} />
-                    Test
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="ghost"
-                    className="h-8"
-                    disabled={!cliPathOverride.trim()}
-                    onClick={() => setCliPathOverride('')}
-                  >
-                    Clear
-                  </Button>
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2 text-xs">
-                <InfoChip label="Version" value={overviewQuery.data?.version ?? 'unknown'} />
-                <InfoChip label="Refresh" value={overviewQuery.data?.status.usageMode ?? 'unknown'} />
-                <InfoChip label="Active" value={overviewQuery.data?.status.accountMode ?? 'none'} />
-                <InfoChip label="Service" value={overviewQuery.data?.status.serviceStatus ?? 'unknown'} />
-              </div>
-
-              <div className="rounded-lg border border-[var(--border)] px-3 py-2">
-                <p className="text-sm font-medium">Commands</p>
-                <div className="mt-2 flex flex-wrap gap-1">
-                  {(overviewQuery.data?.supportedCommands ?? []).map((command) => (
-                    <Badge key={command} variant="secondary">
-                      {command}
-                    </Badge>
-                  ))}
-                </div>
-              </div>
-
-              <Separator />
-
-              <Button
-                size="sm"
-                variant="ghost"
-                className="h-8"
-                disabled={!!busyAction}
-                onClick={() =>
-                  void performCommand(
-                    'clean',
-                    'Cleaning stale account files',
-                    () => cleanAccounts(cliOptions),
-                    { successMessage: 'Cleanup completed.' },
-                  )
-                }
-              >
-                <BrushCleaning className="size-4" />
-                Run clean
-              </Button>
-            </div>
-          ) : null}
-
-          {page === 'console' ? (
-            <div className="flex h-full min-h-0 flex-col gap-2">
-              <SectionTitle
-                title="Console"
-                help="Run exact codex-auth commands and keep a short local history of their output."
-              />
-
-              <Textarea
-                className="min-h-20 text-xs"
-                value={rawCommand}
-                onChange={(event) => setRawCommand(event.target.value)}
-                placeholder="codex-auth list"
-              />
-              <div className="flex gap-2">
-                <Button
-                  size="sm"
-                  className="h-8"
-                  disabled={!!busyAction || !rawCommand.trim()}
-                  onClick={() =>
-                    void performCommand(
-                      'raw-command',
-                      'Running raw command',
-                      () => runRawCommand(rawCommand, cliOptions),
-                      { refresh: true, successMessage: 'Raw command finished.' },
-                    )
-                  }
-                >
-                  <TerminalSquare className="size-4" />
-                  Run
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  className="h-8"
-                  disabled={!!busyAction}
-                  onClick={() => setRawCommand('codex-auth --help')}
-                >
-                  Help
-                </Button>
-              </div>
-
-              <div className="min-h-0 flex-1 space-y-1.5 overflow-y-auto rounded-lg border border-[var(--border)] p-2">
-                {commandLog.length === 0 ? (
-                  <CompactEmptyState text="Recent command output will appear here." />
-                ) : (
-                  commandLog.map((entry) => (
-                    <div
-                      key={entry.id}
-                      className="rounded-lg border border-[var(--border)] bg-[var(--muted)]/40 p-2"
-                    >
-                      <div className="flex items-center justify-between gap-2">
-                        <p className="truncate text-xs font-medium">{entry.title}</p>
-                        <span className="text-[10px] text-[var(--muted-foreground)]">
-                          {new Date(entry.createdAt).toLocaleTimeString()}
-                        </span>
-                      </div>
-                      <pre className="mt-1.5 overflow-x-auto whitespace-pre-wrap rounded-md bg-[var(--surface)] p-2 text-[10px] leading-5">
-                        {formatResult(entry.result)}
-                      </pre>
-                    </div>
-                  ))
-                )}
-              </div>
-            </div>
-          ) : null}
-        </section>
+  return <main className="@container mx-auto max-w-6xl space-y-4 p-3 sm:space-y-5 sm:p-6">
+    <header className="flex items-center justify-between gap-3">
+      <h1 className="text-2xl font-semibold tracking-tight sm:text-3xl">Codex Auth</h1>
+      <Button variant="ghost" size="icon" aria-label="Open GitHub repository" title="Open GitHub repository"
+        onClick={() => void cli.openRepository().catch(error => toast.error(message(error)))}>
+        <GithubIcon />
+      </Button>
+    </header>
+    <Card className="flex-row flex-wrap items-center gap-4 p-4 @2xl:p-5">
+      <div className="min-w-0 flex-1 basis-48">
+        <p className="mb-1 text-xs font-medium text-muted-foreground">Active account</p>
+        <p className="truncate font-semibold" title={active?.label}>{active?.label ?? (overview.isLoading ? 'Loading…' : 'None')}</p>
       </div>
-    </main>
-  )
+      {active && <div className="flex flex-wrap gap-5">
+        <Usage label="5h left" value={active.usage5h} />
+        <Usage label="Weekly left" value={active.usageWeekly} />
+      </div>}
+      <div className="flex flex-wrap gap-2 @max-lg:w-full @max-lg:*:flex-1 @max-lg:*:px-2">
+        <Button disabled={busy} variant="outline" onClick={() => run('Stop Codex', cli.stopCodexGui)}><CircleStop />Stop</Button>
+        <Button disabled={busy} variant="outline" onClick={() => run('Launch Codex', cli.startCodexGui)}><Play />Launch</Button>
+        <Button disabled={busy} onClick={() => run('Restart Codex', cli.restartCodexGui)}><RotateCw />Restart</Button>
+      </div>
+    </Card>
+    <Tabs value={tab} onValueChange={navigate} className="gap-4">
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <TabsList className="max-w-full @max-2xl:w-full *:px-2 @lg:*:px-4 @max-lg:[&_svg]:hidden">
+          <TabsTrigger value="accounts"><Users />Accounts</TabsTrigger>
+          <TabsTrigger value="add"><Plus />Add</TabsTrigger>
+          <TabsTrigger value="settings"><Settings />Settings</TabsTrigger>
+          <TabsTrigger value="console"><SquareTerminal />Console</TabsTrigger>
+        </TabsList>
+        <div className="flex items-center gap-2 @max-2xl:w-full">
+          <NativeSelect aria-label="Usage refresh mode" value={mode} disabled={busy} onChange={e => setMode(e.target.value as cli.RefreshMode)}>
+            <option value="default">CLI default</option><option value="api">API refresh</option><option value="skip-api">Local only</option>
+          </NativeSelect>
+          <Button variant="outline" size="icon" aria-label="Refresh accounts" title="Refresh accounts" disabled={busy || overview.isFetching} onClick={() => void overview.refetch()}>
+            <RefreshCw className={overview.isFetching ? 'animate-spin' : ''} />
+          </Button>
+        </div>
+      </div>
+      {overview.error && <Card role="alert" className="items-start gap-2 p-4 text-sm">
+        <p className="break-all text-destructive">{message(overview.error)}</p>
+        <p>Install the CLI with <code>npm install -g @loongphy/codex-auth</code> or set the executable path.</p>
+        {tab !== 'settings' && <Button variant="outline" size="sm" onClick={() => navigate('settings')}>Codex settings</Button>}
+      </Card>}
+      <TabsContent value="accounts">
+        {data && <Accounts key={path} accounts={accounts} options={options} busy={busy} run={run} add={() => navigate('add')} />}
+      </TabsContent>
+      <TabsContent value="add" forceMount className="data-[state=inactive]:hidden"><AddAccount options={options} busy={busy} run={run} /></TabsContent>
+      <TabsContent value="settings">
+        <SettingsPanel data={data} options={options} busy={busy} run={run} save={value => {
+          if (value) localStorage.setItem(pathKey, value)
+          else localStorage.removeItem(pathKey)
+          if (value === path) void overview.refetch()
+          else setPath(value)
+        }} />
+      </TabsContent>
+      <TabsContent value="console">
+        <ConsolePanel options={options} busy={busy} run={run} log={log} clear={() => setLog([])} commands={data?.supportedCommands ?? []} />
+      </TabsContent>
+    </Tabs>
+  </main>
 }
 
-function SectionTitle({ title, help }: { title: string; help: string }) {
-  return (
-    <div className="flex items-center gap-2">
-      <h2 className="text-sm font-semibold">{title}</h2>
-      <HelpDot text={help} />
+function Usage({ label, value }: { label: string; value: string }) {
+  const [amount, reset] = value.split(' (')
+  return <div className="min-w-24 text-sm">
+    <p className="text-xs text-muted-foreground">{label}</p>
+    <p className="font-medium tabular-nums">{amount === '-' ? '—' : amount}</p>
+    {reset && <p className="text-xs text-muted-foreground">{reset.replace(/\)$/, '')}</p>}
+  </div>
+}
+
+type Panel = { options: cli.CliOptions; run: Run; busy: boolean }
+
+function Accounts({ accounts, options, run, busy, add }: Panel & { accounts: cli.CliAccountOverview[]; add: () => void }) {
+  const [filter, setFilter] = useState('')
+  const [selection, setSelection] = useState<string[]>([])
+  const selected = selection.filter(id => accounts.some(a => a.selector === id))
+  const visible = accounts.filter(a => [a.label, a.email, a.plan, a.selector].some(value => value?.toLowerCase().includes(filter.trim().toLowerCase())))
+  const all = visible.length > 0 && visible.every(a => selected.includes(a.selector))
+  const toggle = (ids: string[], checked: boolean) => setSelection(checked ? [...new Set([...selected, ...ids])] : selected.filter(id => !ids.includes(id)))
+  if (!accounts.length) return <Card className="items-center gap-3 p-8">
+    <CardTitle>No saved accounts</CardTitle>
+    <Button onClick={add}><Plus />Add account</Button>
+  </Card>
+  return <Card className="gap-0 py-0">
+    <div className="flex flex-wrap items-center gap-3 p-4">
+      <div className="relative min-w-40 flex-1">
+        <Search className="absolute left-3 top-2.5 size-4 text-muted-foreground" />
+        <Input aria-label="Search accounts" placeholder="Search accounts or plans" className="pl-9" value={filter} onChange={e => setFilter(e.target.value)} />
+      </div>
+      <Label><input type="checkbox" checked={all} disabled={busy || !visible.length} onChange={e => toggle(visible.map(a => a.selector), e.target.checked)} />All visible ({visible.length})</Label>
+      {selected.length > 0 && <ConfirmAction title="Remove selected accounts?" label="Remove" destructive
+        description={`Remove ${selected.length} saved account(s) from this computer, including any selected outside the filter. This cannot be undone.`}
+        onConfirm={() => run('Remove accounts', async () => {
+          const result = await cli.removeAccounts(selected, options)
+          setSelection([])
+          return result
+        })}>
+        <Button variant="destructive" size="sm" disabled={busy}><Trash2 />Remove ({selected.length})</Button>
+      </ConfirmAction>}
     </div>
-  )
+    {!visible.length && <p className="p-5 text-sm text-muted-foreground">No matching accounts.</p>}
+    {visible.map(a => <div key={a.index} className="flex flex-wrap items-center gap-x-5 gap-y-3 border-t p-4 @2xl:grid @2xl:grid-cols-[minmax(0,1fr)_14rem_16rem]">
+      <div className="flex min-w-0 flex-1 basis-56 items-center gap-3">
+        <input type="checkbox" aria-label={`Select ${a.label}`} disabled={busy} checked={selected.includes(a.selector)} onChange={e => toggle([a.selector], e.target.checked)} />
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="truncate text-sm font-semibold" title={a.email ?? a.label}>{a.label}</span>
+            {a.isActive && <span className="flex shrink-0 items-center gap-1 rounded-full bg-emerald-500/10 px-2 py-0.5 text-xs font-medium text-emerald-700 dark:text-emerald-400"><Check className="size-3" />Active</span>}
+          </div>
+          <p className="truncate text-xs text-muted-foreground">#{a.index} · {a.plan} · {a.lastActivity}</p>
+        </div>
+      </div>
+      <div className="flex gap-4 @2xl:w-56"><Usage label="5h left" value={a.usage5h} /><Usage label="Weekly left" value={a.usageWeekly} /></div>
+      <div className="flex gap-2 @2xl:w-64 @2xl:justify-end">
+        {!a.isActive && <>
+          <Button size="sm" variant="outline" disabled={busy} onClick={() => run('Switch account', () => cli.switchAccount(a.selector, options))}><ArrowRightLeft />Switch</Button>
+          <Button size="sm" disabled={busy} onClick={() => run('Switch and relaunch', () => cli.switchAccountAndRelaunch(a.selector, options))}><RotateCw />Switch + Relaunch</Button>
+        </>}
+      </div>
+    </div>)}
+  </Card>
+}
+
+function AddAccount({ run, busy, options }: Panel) {
+  const [mode, setMode] = useState<cli.ImportMode>('file')
+  const [path, setPath] = useState('')
+  const [alias, setAlias] = useState('')
+  const [instructions, setInstructions] = useState('')
+  const login = (device: boolean) => {
+    setInstructions('')
+    run(device ? 'Device login' : 'Browser login', async () => {
+      try {
+        await cli.startLogin(device, line => setInstructions(text => text + line + '\n'), options)
+      } finally {
+        setInstructions('')
+      }
+    })
+  }
+  const rebuild = mode === 'purge'
+  const submit = () => run(rebuild ? 'Rebuild registry' : 'Import accounts', () =>
+    cli.runImport({ mode, path, alias: rebuild ? undefined : alias }, options))
+  return <div className="grid items-start gap-4 @3xl:grid-cols-2">
+    <Card className="gap-4 p-5">
+      <CardTitle>Sign in</CardTitle>
+      <div className="flex flex-wrap gap-2">
+        <Button disabled={busy} onClick={() => login(false)}><Globe />Browser login</Button>
+        <Button disabled={busy} variant="outline" onClick={() => login(true)}><KeyRound />Device login</Button>
+      </div>
+      {instructions && <pre role="status" className="select-text whitespace-pre-wrap break-all rounded-lg bg-muted p-3 text-sm">{instructions}</pre>}
+    </Card>
+    <Card className="gap-4 p-5">
+      <CardTitle>Import accounts</CardTitle>
+      <NativeSelect aria-label="Import type" value={mode} onChange={e => setMode(e.target.value as cli.ImportMode)}>
+        <option value="file">File or folder</option><option value="cpa">CPA JSON</option><option value="purge">Rebuild registry</option>
+      </NativeSelect>
+      <Label htmlFor="import-path">{mode === 'file' ? 'File or folder path' : 'Scan path (optional)'}</Label>
+      <Input id="import-path" value={path} onChange={e => setPath(e.target.value)} />
+      {!rebuild && <><Label htmlFor="import-alias">Alias (optional)</Label><Input id="import-alias" value={alias} onChange={e => setAlias(e.target.value)} /></>}
+      {rebuild ? <ConfirmAction title="Rebuild account registry?" label="Rebuild" destructive
+        description="This replaces the local registry with accounts discovered during the scan." onConfirm={submit}>
+        <Button variant="outline" disabled={busy}>Rebuild registry</Button>
+      </ConfirmAction> : <Button disabled={busy || (mode === 'file' && !path.trim())} onClick={submit}>Import</Button>}
+    </Card>
+  </div>
+}
+
+function SettingsPanel({ data, options, run, busy, save }: Panel & { data?: cli.CliOverview; save: (path: string) => void }) {
+  const [draft, setDraft] = useState(options.cliPath ?? '')
+  const status = data?.status
+  return <div className="grid items-start gap-4 @3xl:grid-cols-2">
+    <Card className="gap-4 p-5">
+      <CardTitle>Codex Auth CLI</CardTitle>
+      <Label htmlFor="codex-path">Executable path</Label>
+      <Input id="codex-path" placeholder="Detect automatically" spellCheck={false} value={draft} onChange={e => setDraft(e.target.value)} />
+      <div className="flex gap-2">
+        <Button disabled={busy} onClick={() => save(draft.trim())}>Save and test</Button>
+        <Button disabled={busy} variant="outline" onClick={() => { setDraft(''); save('') }}>Reset</Button>
+      </div>
+      {data && <div className="break-all text-sm text-muted-foreground">
+        <p>{data.version}</p><p>{data.cliPath}</p>
+      </div>}
+    </Card>
+    {status && <Card className="gap-4 p-5">
+      <CardTitle>Usage and switching</CardTitle>
+      <p className="text-sm text-muted-foreground">Usage mode · {status.usageMode} &nbsp; Service · {status.serviceStatus}</p>
+      {data?.supportedCommands.includes('status') ? <>
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" disabled={busy} onClick={() => run('Update auto-switch', () => cli.setAutoSwitch(!status.autoSwitchEnabled, options))}>
+            {status.autoSwitchEnabled ? 'Disable' : 'Enable'} auto-switch
+          </Button>
+          <Button variant="outline" disabled={busy} onClick={() => run('Change API mode', () => cli.setApiMode(status.usageMode !== 'api', options))}>
+            {status.usageMode === 'api' ? 'Use local mode' : 'Use API mode'}
+          </Button>
+        </div>
+        <form className="grid grid-cols-2 gap-3" key={`${status.threshold5hPercent}-${status.thresholdWeeklyPercent}`} onSubmit={e => {
+          e.preventDefault()
+          const form = new FormData(e.currentTarget)
+          const percent = (name: string) => form.get(name) ? Number(form.get(name)) : undefined
+          run('Save thresholds', () => cli.setAutoSwitchThresholds(percent('hours'), percent('weekly'), options))
+        }}>
+          <label className="space-y-2 text-sm">5-hour threshold (%)<Input name="hours" type="number" min={0} max={100} defaultValue={status.threshold5hPercent ?? ''} /></label>
+          <label className="space-y-2 text-sm">Weekly threshold (%)<Input name="weekly" type="number" min={0} max={100} defaultValue={status.thresholdWeeklyPercent ?? ''} /></label>
+          <Button className="col-span-2" disabled={busy}>Save thresholds</Button>
+        </form>
+      </> : <p className="text-sm text-muted-foreground">This CLI version supports per-refresh usage settings. Auto-switch settings are unavailable.</p>}
+      <ConfirmAction title="Clean account files?" description="Delete stale files and backups from the local account directory." label="Clean" destructive onConfirm={() => run('Clean files', () => cli.cleanAccounts(options))}>
+        <Button className="self-start" variant="outline" disabled={busy}><Trash2 />Clean stale files</Button>
+      </ConfirmAction>
+    </Card>}
+  </div>
+}
+
+function ConsolePanel({ log, clear, commands, run, busy, options }: Panel & { log: Entry[]; clear: () => void; commands: string[] }) {
+  const [command, setCommand] = useState('codex-auth list')
+  return <Card className="gap-4 p-5">
+    <Label htmlFor="codex-command">Run a codex-auth command on this computer</Label>
+    <Textarea id="codex-command" className="font-mono" spellCheck={false} value={command} onChange={e => setCommand(e.target.value)} />
+    <div className="flex flex-wrap gap-2">
+      <Button disabled={busy || !command.trim()} onClick={() => run('Run command', () => cli.runRawCommand(command, options))}><Play />Run</Button>
+      <Button disabled={busy} variant="outline" onClick={() => run('CLI help', () => cli.getCommandHelp(undefined, options))}>Help</Button>
+      <div className="w-44">
+        <NativeSelect aria-label="Command help" disabled={busy} value="" onChange={e => {
+          const name = e.target.value
+          run(name + ' help', () => cli.getCommandHelp(name, options))
+        }}>
+          <option value="" disabled>Command help</option>
+          {commands.filter(name => !name.startsWith('-')).map(name => <option key={name}>{name}</option>)}
+        </NativeSelect>
+      </div>
+      {log.length > 0 && <Button variant="ghost" className="ml-auto" onClick={clear}>Clear history</Button>}
+    </div>
+    {log.map((entry, index) => <details key={log.length - index} open={index === 0} className="min-w-0 border-t pt-3">
+      <summary className={`cursor-pointer break-all font-mono text-sm ${entry.failed ? 'text-destructive' : ''}`}>{entry.title}</summary>
+      <pre className="mt-3 max-h-96 overflow-auto rounded-lg bg-muted p-4 text-xs">{entry.output}</pre>
+    </details>)}
+  </Card>
 }
 
 function GithubIcon() {
   return <svg className="size-4" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M12 .9a11.1 11.1 0 0 0-3.51 21.63c.56.1.76-.24.76-.54v-2.12c-3.1.67-3.75-1.31-3.75-1.31-.5-1.28-1.23-1.62-1.23-1.62-1.01-.69.08-.68.08-.68 1.12.08 1.71 1.15 1.71 1.15.99 1.7 2.6 1.21 3.23.93.1-.72.39-1.21.71-1.49-2.47-.28-5.07-1.24-5.07-5.49 0-1.21.43-2.2 1.14-2.98-.12-.28-.5-1.41.11-2.94 0 0 .93-.3 3.05 1.14a10.6 10.6 0 0 1 5.55 0c2.12-1.44 3.05-1.14 3.05-1.14.61 1.53.23 2.66.11 2.94.71.78 1.14 1.77 1.14 2.98 0 4.26-2.61 5.2-5.09 5.48.4.35.76 1.04.76 2.1v3.12c0 .3.2.65.77.54A11.1 11.1 0 0 0 12 .9Z" /></svg>
 }
-
-function HelpDot({ text }: { text: string }) {
-  return (
-    <div className="group relative">
-      <div className="flex size-4 cursor-help items-center justify-center rounded-full border border-[var(--border)] text-[10px] font-semibold text-[var(--muted-foreground)]">
-        ?
-      </div>
-      <div className="pointer-events-none absolute left-1/2 top-6 z-20 hidden w-48 -translate-x-1/2 rounded-lg border border-[var(--border)] bg-[var(--surface)] p-2 text-[11px] leading-5 shadow-lg group-hover:block group-focus-within:block">
-        {text}
-      </div>
-    </div>
-  )
-}
-
-function MetricTile({
-  label,
-  value,
-  wrapValue = false,
-}: {
-  label: string
-  value: string
-  wrapValue?: boolean
-}) {
-  return (
-    <div className="rounded-lg border border-[var(--border)] px-2 py-1.5">
-      <span className="block text-[9px] font-semibold uppercase tracking-[0.16em] text-[var(--muted-foreground)]">
-        {label}
-      </span>
-      <span
-        className={cn(
-          'mt-1 block text-xs font-medium',
-          wrapValue ? 'break-words leading-4 whitespace-normal' : 'truncate',
-        )}
-      >
-        {value}
-      </span>
-    </div>
-  )
-}
-
-function InfoChip({ label, value }: { label: string; value: string }) {
-  return (
-    <div className="rounded-lg border border-[var(--border)] px-2.5 py-2">
-      <span className="block text-[9px] font-semibold uppercase tracking-[0.16em] text-[var(--muted-foreground)]">
-        {label}
-      </span>
-      <span className="mt-1 block truncate text-xs">{value}</span>
-    </div>
-  )
-}
-
-function CompactEmptyState({ text }: { text: string }) {
-  return (
-    <div className="rounded-lg border border-dashed border-[var(--border)] px-3 py-5 text-center text-xs text-[var(--muted-foreground)]">
-      {text}
-    </div>
-  )
-}
-
-function AccountItem({
-  account,
-  isSelected,
-  isWorking,
-  isRelaunching,
-  isBusy,
-  onSelect,
-  onSwitch,
-  onSwitchAndRelaunch,
-}: {
-  account: CliAccountOverview
-  isSelected: boolean
-  isWorking: boolean
-  isRelaunching: boolean
-  isBusy: boolean
-  onSelect: () => void
-  onSwitch: () => void
-  onSwitchAndRelaunch: () => void
-}) {
-  return (
-    <div
-      className={cn(
-        'rounded-lg border px-2.5 py-2',
-        account.isActive ? 'border-[var(--ring)] bg-[var(--accent)]/45' : 'border-[var(--border)]',
-      )}
-    >
-      <div className="flex items-start gap-2">
-        <Checkbox checked={isSelected} onChange={() => onSelect()} />
-        <div className="min-w-0 flex-1 space-y-1.5">
-          <div className="flex items-start justify-between gap-2">
-            <p className="truncate text-sm font-medium">{account.label}</p>
-            <div className="flex shrink-0 gap-1">
-              {account.isActive ? <Badge variant="success">Active</Badge> : null}
-              <Badge variant="outline">#{account.index}</Badge>
-            </div>
-          </div>
-
-          <div className="flex flex-wrap items-center gap-1.5 text-[10px] text-[var(--muted-foreground)]">
-            <Badge variant="secondary">{account.plan}</Badge>
-            <span>{account.usage5h}</span>
-            <span>{account.usageWeekly}</span>
-            <span>{account.lastActivity}</span>
-          </div>
-
-          <div className="flex flex-wrap justify-end gap-1">
-            <Button
-              size="sm"
-              variant={account.isActive ? 'outline' : 'default'}
-              className="h-7 px-2"
-              disabled={account.isActive || isBusy}
-              onClick={onSwitch}
-            >
-              {isWorking ? (
-                <>
-                  <RefreshCw className="size-3.5 animate-spin" />
-                  Wait
-                </>
-              ) : account.isActive ? (
-                <><ArrowRightLeft className="size-3.5" /> Current</>
-              ) : (
-                <><ArrowRightLeft className="size-3.5" /> Switch</>
-              )}
-            </Button>
-            <Button
-              size="sm"
-              variant="outline"
-              className="h-7 px-2"
-              disabled={account.isActive || isBusy}
-              onClick={onSwitchAndRelaunch}
-              title="Stop Codex GUI and background processes, switch account, then relaunch"
-            >
-              {isRelaunching ? <RefreshCw className="size-3.5 animate-spin" /> : <Power className="size-3.5" />}
-              {isRelaunching ? 'Wait' : 'Switch + Relaunch'}
-            </Button>
-          </div>
-        </div>
-      </div>
-    </div>
-  )
-}
-
-function preferredResultMessage(result: CliCommandResult, fallback: string) {
-  const stdout = result.stdout.trim()
-  if (stdout) {
-    return stdout.split('\n').at(-1) ?? fallback
-  }
-
-  const stderr = result.stderr.trim()
-  if (stderr) {
-    return stderr.split('\n').at(-1) ?? fallback
-  }
-
-  return fallback
-}
-
-function errorMessage(error: unknown, fallback: string) {
-  if (typeof error === 'string' && error.trim()) {
-    return error.trim()
-  }
-
-  if (error instanceof Error && error.message.trim()) {
-    return error.message.trim()
-  }
-
-  return fallback
-}
-
-function formatResult(result: CliCommandResult) {
-  const parts = [
-    `Command: ${result.commandDisplay}`,
-    `Exit code: ${String(result.exitCode ?? 'n/a')}`,
-  ]
-
-  if (result.stdout.trim()) {
-    parts.push('', 'stdout:', result.stdout.trim())
-  }
-
-  if (result.stderr.trim()) {
-    parts.push('', 'stderr:', result.stderr.trim())
-  }
-
-  return parts.join('\n')
-}
-
-export default App

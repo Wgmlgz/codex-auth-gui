@@ -1,18 +1,17 @@
-import type { TextareaHTMLAttributes } from 'react'
+import * as React from "react"
+import { cn } from "@/lib/utils"
 
-import { cn } from '@/lib/utils'
-
-export function Textarea({
-  className,
-  ...props
-}: TextareaHTMLAttributes<HTMLTextAreaElement>) {
+function Textarea({ className, ...props }: React.ComponentProps<"textarea">) {
   return (
     <textarea
+      data-slot="textarea"
       className={cn(
-        'min-h-24 w-full rounded-md border border-[var(--border)] bg-[var(--input)] px-3 py-2 text-sm text-[var(--foreground)] shadow-sm outline-none transition placeholder:text-[var(--muted-foreground)] focus:border-[var(--ring)] focus:ring-2 focus:ring-[color-mix(in_oklab,var(--ring),transparent_72%)] disabled:cursor-not-allowed disabled:opacity-50',
-        className,
+        "flex field-sizing-content min-h-16 w-full rounded-md bg-muted px-3 py-2 text-base shadow-xs transition-[color,box-shadow] outline-none placeholder:text-muted-foreground focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:cursor-not-allowed disabled:opacity-50 aria-invalid:ring-1 aria-invalid:ring-destructive/60 md:text-sm dark:bg-input/30 dark:aria-invalid:ring-destructive/40",
+        className
       )}
       {...props}
     />
   )
 }
+
+export { Textarea }

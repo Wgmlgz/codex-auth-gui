@@ -510,10 +510,7 @@ fn preferred_output_message(stdout: &str, stderr: &str) -> String {
     "No output was produced.".to_string()
 }
 
-fn execute_codex_auth(
-    args: &[String],
-    cli_path: Option<String>,
-) -> Result<CliCommandResult, String> {
+fn cli_command(cli_path: Option<String>) -> Result<Command, String> {
     let invocation = cli_invocation(cli_path)?;
     let mut command = Command::new(&invocation.program);
     configure_hidden_process(&mut command);
@@ -521,6 +518,14 @@ fn execute_codex_auth(
         command.env("PATH", path_env);
     }
     command.args(&invocation.prefix_args);
+    Ok(command)
+}
+
+fn execute_codex_auth(
+    args: &[String],
+    cli_path: Option<String>,
+) -> Result<CliCommandResult, String> {
+    let mut command = cli_command(cli_path)?;
     command.args(args);
 
     let output = command
@@ -1273,91 +1278,64 @@ async fn switch_account(
 
 #[tauri::command]
 async fn remove_accounts(
-    account_ids: Option<Vec<String>>,
-    queries: Option<Vec<String>>,
-    all: Option<bool>,
-    refresh_mode: Option<String>,
+    account_ids: Vec<String>,
     cli_path: Option<String>,
 ) -> Result<CliCommandResult, String> {
-    let remove_all = all.unwrap_or(false);
-    let selectors = account_ids
-        .or(queries)
-        .unwrap_or_default()
-        .into_iter()
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .collect::<Vec<_>>();
-
-    run_blocking(move || {
-        if remove_all {
-            return ensure_success(
-                "Removing all accounts",
-                execute_codex_auth(
-                    &[String::from("remove"), String::from("--all")],
-                    cli_path.clone(),
-                )?,
-            );
-        }
-
-        if selectors.is_empty() {
-            return Err("Select at least one account to remove.".to_string());
-        }
-
-        // Resolve display numbers against the same list before removing any rows.
-        if selectors
+    if account_ids.is_empty()
+        || account_ids
             .iter()
-            .any(|selector| selector.parse::<u64>().is_ok())
-        {
-            let mut args = vec![String::from("remove")];
-            push_refresh_mode(&mut args, refresh_mode);
-            args.extend(selectors);
-            return ensure_success("Removing accounts", execute_codex_auth(&args, cli_path)?);
-        }
-
-        let mut stdout_chunks = Vec::new();
-        let mut stderr_chunks = Vec::new();
-
-        for selector in selectors {
-            let mut args = vec![String::from("remove")];
-            push_refresh_mode(&mut args, refresh_mode.clone());
-            args.push(selector);
-            let result = ensure_success(
-                "Removing account",
-                execute_codex_auth(&args, cli_path.clone())?,
-            )?;
-
-            if !result.stdout.trim().is_empty() {
-                stdout_chunks.push(result.stdout.trim().to_string());
-            }
-
-            if !result.stderr.trim().is_empty() {
-                stderr_chunks.push(result.stderr.trim().to_string());
-            }
-        }
-
-        Ok(CliCommandResult {
-            ok: true,
-            stdout: stdout_chunks.join("\n"),
-            stderr: stderr_chunks.join("\n"),
-            exit_code: Some(0),
-            command_display: "codex-auth remove <selected accounts>".to_string(),
-        })
+            .any(|id| id.trim().is_empty() || id.starts_with('-'))
+    {
+        return Err("Select one or more valid account names.".into());
+    }
+    run_blocking(move || {
+        // Resolve all display numbers against the same inventory before deleting.
+        let mut args = vec![String::from("remove")];
+        args.extend(account_ids);
+        ensure_success("Removing accounts", execute_codex_auth(&args, cli_path)?)
     })
     .await
 }
 
+// Device login prints the verification code before waiting for approval.
+// Forward both streams to the initiating window without saving codes in history.
+fn login_output(stream: impl std::io::Read, progress: &tauri::ipc::Channel<String>) {
+    use std::io::{BufRead, BufReader};
+    for line in BufReader::new(stream).lines().map_while(Result::ok) {
+        let _ = progress.send(line);
+    }
+}
+
 #[tauri::command]
 async fn start_login(
-    device_auth: Option<bool>,
+    device_auth: bool,
     cli_path: Option<String>,
-) -> Result<CliCommandResult, String> {
+    progress: tauri::ipc::Channel<String>,
+) -> Result<(), String> {
+    use std::process::Stdio;
     run_blocking(move || {
-        let mut args = vec![String::from("login")];
-        if device_auth.unwrap_or(false) {
-            args.push(String::from("--device-auth"));
+        let mut command = cli_command(cli_path)?;
+        command.arg("login");
+        if device_auth {
+            command.arg("--device-auth");
         }
-
-        ensure_success("Starting login flow", execute_codex_auth(&args, cli_path)?)
+        let mut child = command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|error| format!("Could not start login: {error}"))?;
+        std::thread::scope(|scope| {
+            let stdout = child.stdout.take().unwrap();
+            let stderr = child.stderr.take().unwrap();
+            scope.spawn(|| login_output(stdout, &progress));
+            login_output(stderr, &progress);
+        });
+        let status = child.wait().map_err(|error| error.to_string())?;
+        if !status.success() {
+            return Err(format!("Login failed ({status})."));
+        }
+        Ok(())
     })
     .await
 }

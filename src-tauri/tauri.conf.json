@@ -13,7 +13,7 @@
     "windows": [
       {
         "title": "Codex Auth GUI",
-        "width": 440,
+        "width": 960,
         "height": 760,
         "minWidth": 400,
         "minHeight": 660,

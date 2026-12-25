@@ -1,4 +1,4 @@
-import { invoke } from '@tauri-apps/api/core'
+import { Channel, invoke } from '@tauri-apps/api/core'
 
 export type RefreshMode = 'default' | 'api' | 'skip-api'
 export type ImportMode = 'file' | 'cpa' | 'purge'
@@ -107,19 +107,19 @@ export async function openRepository() {
 
 export async function removeAccounts(
   selectors: string[],
-  options?: { all?: boolean; refreshMode?: RefreshMode; cliPath?: string },
+  options?: CliOptions,
 ) {
   return invoke<CliCommandResult>('remove_accounts', {
     accountIds: selectors,
-    all: options?.all ?? false,
-    refreshMode:
-      (options?.refreshMode ?? 'default') === 'default' ? null : options?.refreshMode,
     cliPath: normalizedCliPath(options),
   })
 }
 
-export async function startLogin(deviceAuth = false, options?: CliOptions) {
-  return invoke<CliCommandResult>('start_login', {
+export async function startLogin(deviceAuth: boolean, onLine: (line: string) => void, options?: CliOptions) {
+  const progress = new Channel<string>()
+  progress.onmessage = onLine
+  return invoke<void>('start_login', {
+    progress,
     deviceAuth,
     cliPath: normalizedCliPath(options),
   })

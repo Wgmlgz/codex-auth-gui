@@ -4,11 +4,11 @@
 
 Compact Tauri desktop wrapper for [`codex-auth`](https://github.com/Loongphy/codex-auth).
 
-The app does not manage auth files itself. It shells out to the installed `codex-auth` CLI for reads and writes, then presents the results in a small utility-style interface built with Tauri, React, TypeScript, and shadcn-style components.
+The app uses the installed `codex-auth` CLI for account reads and writes. Its layout follows Frog’s desktop Codex tab, with a compact view for narrow windows.
 
 ## Screenshots
 
-![Screenshot](screenshots/main.png)
+![Accounts and remaining usage with sample data](screenshots/main.png)
 
 ## What It Covers
 
@@ -17,9 +17,9 @@ The app does not manage auth files itself. It shells out to the installed `codex
 - Account switching via `codex-auth switch <query>`
 - Account switching with a full Codex GUI stop and relaunch
 - Codex GUI stop, launch, and restart controls (Windows, macOS, and Linux desktop)
-- Browser login and device auth login via `codex-auth login`
+- Browser and device login with live instructions in **Add**. Login codes stay out of Console history.
 - File, CPA, and purge imports via `codex-auth import ...`
-- Removal flows via `codex-auth remove ...`
+- Multi-account removal with a confirmation dialog
 - Auto-switch toggles and thresholds via `codex-auth config auto ...`
 - API/local usage mode via `codex-auth config api ...`
 - Cleanup via `codex-auth clean`
@@ -102,7 +102,7 @@ artifacts only. To retry a release, rerun **Publish Codex Auth GUI** on `main`.
 ## Notes
 
 - The app is intended to be launched through Tauri. Running only the Vite dev server will render the UI, but Tauri command invocations will not be available there.
-- The UI is compact on purpose and designed for a small utility window.
+- The window opens at 960 × 760 and can shrink to 400 pixels wide. Available settings depend on the installed CLI version.
 - The current page is hash-addressable for quick local previews:
 
 ```text
