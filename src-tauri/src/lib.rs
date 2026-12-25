@@ -1,13 +1,20 @@
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashSet,
     env,
     path::Path,
     process::Command,
-    sync::{Mutex, OnceLock},
+    sync::OnceLock,
     time::{SystemTime, UNIX_EPOCH},
 };
+#[cfg(target_os = "macos")]
+mod macos;
+#[cfg(target_os = "macos")]
+use macos::{start_codex_gui_if_needed, stop_codex_gui_processes};
+
+#[cfg(not(target_os = "macos"))]
+use std::{collections::HashSet, sync::Mutex};
+#[cfg(not(target_os = "macos"))]
 use sysinfo::{Pid, Process, ProcessesToUpdate, System};
 
 #[cfg(not(target_os = "windows"))]
@@ -17,6 +24,7 @@ use std::{fs, path::PathBuf};
 use std::os::windows::process::CommandExt;
 
 static CLI_INVOCATION: OnceLock<Result<CliInvocation, String>> = OnceLock::new();
+#[cfg(not(target_os = "macos"))]
 static LAST_CODEX_GUI_EXECUTABLE: Mutex<Option<std::path::PathBuf>> = Mutex::new(None);
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -539,6 +547,7 @@ fn ensure_success(context: &str, result: CliCommandResult) -> Result<CliCommandR
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn is_codex_gui_process(process: &Process) -> bool {
     let name = process.name().to_string_lossy().to_ascii_lowercase();
     let path = process
@@ -547,6 +556,7 @@ fn is_codex_gui_process(process: &Process) -> bool {
     is_codex_gui_process_name_and_path(&name, path.as_deref())
 }
 
+#[cfg(not(target_os = "macos"))]
 fn is_codex_gui_process_name_and_path(name: &str, path: Option<&str>) -> bool {
     let name = name.to_ascii_lowercase();
     #[cfg(not(target_os = "windows"))]
@@ -556,16 +566,13 @@ fn is_codex_gui_process_name_and_path(name: &str, path: Option<&str>) -> bool {
         path.is_some_and(|path| path.contains("\\openai.codex_") && path.contains("\\app\\"))
             || (name == "codex.exe" && path.is_some_and(|path| path.contains("\\codex\\codex.exe")))
     }
-    #[cfg(target_os = "macos")]
-    {
-        name == "codex" || name.starts_with("codex helper")
-    }
     #[cfg(target_os = "linux")]
     {
         name == "codex-desktop" || name == "codex-gui" || name.starts_with("codex helper")
     }
 }
 
+#[cfg(not(target_os = "macos"))]
 fn codex_gui_processes(system: &System) -> Vec<Pid> {
     let mut selected: Vec<Pid> = system
         .processes()
@@ -590,6 +597,7 @@ fn codex_gui_processes(system: &System) -> Vec<Pid> {
     selected
 }
 
+#[cfg(not(target_os = "macos"))]
 fn running_codex_gui_executable(system: &System) -> Option<std::path::PathBuf> {
     system
         .processes()
@@ -601,10 +609,6 @@ fn running_codex_gui_executable(system: &System) -> Option<std::path::PathBuf> {
                 name == "chatgpt.exe" && is_codex_gui_process(process)
                     || name == "codex.exe" && is_codex_gui_process(process)
             }
-            #[cfg(target_os = "macos")]
-            {
-                name == "codex"
-            }
             #[cfg(target_os = "linux")]
             {
                 name == "codex-desktop" || name == "codex-gui"
@@ -613,6 +617,7 @@ fn running_codex_gui_executable(system: &System) -> Option<std::path::PathBuf> {
         .and_then(|process| process.exe().map(Path::to_path_buf))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn stop_codex_gui_processes() -> Result<Option<std::path::PathBuf>, String> {
     let mut system = System::new_all();
     system.refresh_processes(ProcessesToUpdate::All, true);
@@ -663,20 +668,8 @@ fn confirm_active_account(selector: &str, cli_path: Option<String>) -> Result<()
     ))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn launch_codex_gui(executable: Option<std::path::PathBuf>) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        // Launch Services resolves the installed app even when its bundle moved.
-        if Command::new("open")
-            .args(["-a", "Codex"])
-            .status()
-            .is_ok_and(|status| status.success())
-            && wait_for_codex_gui_running()
-        {
-            return Ok(());
-        }
-    }
-
     #[cfg(target_os = "windows")]
     {
         let store_install = executable.as_ref().is_some_and(|path| {
@@ -742,6 +735,7 @@ fn launch_codex_gui(executable: Option<std::path::PathBuf>) -> Result<(), String
     Err(remembered_error.unwrap_or_else(|| "Could not locate Codex GUI. Start it once manually so this app can remember its executable path.".to_string()))
 }
 
+#[cfg(not(target_os = "macos"))]
 fn wait_for_codex_gui_running() -> bool {
     let mut system = System::new_all();
     for _ in 0..50 {
@@ -752,10 +746,6 @@ fn wait_for_codex_gui_running() -> bool {
             {
                 name == "chatgpt.exe" && is_codex_gui_process(process)
                     || name == "codex.exe" && is_codex_gui_process(process)
-            }
-            #[cfg(target_os = "macos")]
-            {
-                name == "codex"
             }
             #[cfg(target_os = "linux")]
             {
@@ -774,27 +764,28 @@ async fn stop_codex_gui() -> Result<(), String> {
     run_blocking(|| stop_codex_gui_processes().map(|_| ())).await
 }
 
+#[cfg(not(target_os = "macos"))]
+fn start_codex_gui_if_needed() -> Result<(), String> {
+    let mut system = System::new_all();
+    system.refresh_processes(ProcessesToUpdate::All, true);
+    if !codex_gui_processes(&system).is_empty() {
+        return Ok(());
+    }
+    let executable = LAST_CODEX_GUI_EXECUTABLE
+        .lock()
+        .ok()
+        .and_then(|last| last.clone());
+    launch_codex_gui(executable)
+}
+
 #[tauri::command]
 async fn start_codex_gui() -> Result<(), String> {
-    run_blocking(|| {
-        let mut system = System::new_all();
-        system.refresh_processes(ProcessesToUpdate::All, true);
-        if !codex_gui_processes(&system).is_empty() {
-            return Ok(());
-        }
-        let executable = LAST_CODEX_GUI_EXECUTABLE
-            .lock()
-            .ok()
-            .and_then(|last| last.clone());
-        launch_codex_gui(executable)
-    })
-    .await
+    run_blocking(start_codex_gui_if_needed).await
 }
 
 #[tauri::command]
 async fn switch_account_and_relaunch(
     account_id: String,
-    refresh_mode: Option<String>,
     cli_path: Option<String>,
 ) -> Result<CliCommandResult, String> {
     let selector = account_id.trim().to_string();
@@ -804,17 +795,22 @@ async fn switch_account_and_relaunch(
     run_blocking(move || {
         // Resolve the CLI before closing Codex so a missing CLI leaves the app running.
         cli_invocation(cli_path.clone())?;
+        #[cfg(not(target_os = "macos"))]
         let executable = stop_codex_gui_processes()?;
-        let mut args = vec![String::from("switch")];
-        push_refresh_mode(&mut args, refresh_mode);
-        args.push(selector);
+        #[cfg(target_os = "macos")]
+        stop_codex_gui_processes()?;
+        let args = [String::from("switch"), selector];
         let result = execute_codex_auth(&args, cli_path.clone())
             .and_then(|result| ensure_success("Switching accounts", result))
             .map_err(|error| format!("{error}\n\nCodex remains stopped."))?;
         confirm_active_account(&args[args.len() - 1], cli_path)?;
         // Do not start a new instance while an old tray or helper process remains.
         stop_codex_gui_processes()?;
-        launch_codex_gui(executable).map_err(|error| format!("Account switched, but {error}"))?;
+        #[cfg(not(target_os = "macos"))]
+        let launch = launch_codex_gui(executable);
+        #[cfg(target_os = "macos")]
+        let launch = start_codex_gui_if_needed();
+        launch.map_err(|error| format!("Account switched, but {error}"))?;
         Ok(result)
     })
     .await
@@ -1260,7 +1256,6 @@ async fn get_cli_overview(
 async fn switch_account(
     account_id: Option<String>,
     query: Option<String>,
-    refresh_mode: Option<String>,
     cli_path: Option<String>,
 ) -> Result<CliCommandResult, String> {
     let selector = account_id
@@ -1270,9 +1265,7 @@ async fn switch_account(
         .ok_or_else(|| "Pick an account before switching.".to_string())?;
 
     run_blocking(move || {
-        let mut args = vec![String::from("switch")];
-        push_refresh_mode(&mut args, refresh_mode);
-        args.push(selector);
+        let args = [String::from("switch"), selector];
         ensure_success("Switching accounts", execute_codex_auth(&args, cli_path)?)
     })
     .await
@@ -1576,13 +1569,14 @@ pub fn run() {
 #[cfg(test)]
 mod tests {
     use super::{
-        is_codex_gui_process_name_and_path, parse_json_list, parse_list_output, parse_raw_command,
-        parse_status_output, parse_supported_commands, status_overview_from_list,
-        supports_json_list,
+        parse_json_list, parse_list_output, parse_raw_command, parse_status_output,
+        parse_supported_commands, status_overview_from_list, supports_json_list,
     };
 
+    #[cfg(not(target_os = "macos"))]
     #[test]
     fn only_targets_codex_gui_processes() {
+        use super::is_codex_gui_process_name_and_path;
         assert!(!is_codex_gui_process_name_and_path(
             "codex-auth-gui.exe",
             None
@@ -1601,8 +1595,6 @@ mod tests {
                 Some(r"c:\tools\codex.exe")
             ));
         }
-        #[cfg(target_os = "macos")]
-        assert!(is_codex_gui_process_name_and_path("Codex", None));
         #[cfg(target_os = "linux")]
         assert!(is_codex_gui_process_name_and_path("codex-desktop", None));
     }

@@ -1,0 +1,105 @@
+name: Publish Codex Auth GUI
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: codex-auth-gui-main-releases
+  queue: max
+
+jobs:
+  version:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      number: ${{ steps.version.outputs.number }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: version
+        name: Choose the next minor version
+        run: |
+          set -euo pipefail
+          # Sort the old app-v tags and new v tags together by numeric version.
+          latest="$(git tag | sed -nE 's/^(app-)?v([0-9]+\.[0-9]+\.[0-9]+)$/\2 &/p' | sort -V | tail -1)"
+          base="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          if [[ -n "$latest" ]]; then
+            tag="${latest#* }"
+            if [[ "$(git rev-parse "$tag^{commit}")" == "$GITHUB_SHA" ]] ||
+               ! git merge-base --is-ancestor "$tag" HEAD; then
+              echo "This commit or a newer commit is already tagged ($tag)."
+              exit 0
+            fi
+            base="${latest%% *}"
+          fi
+          IFS=. read -r major minor _ <<< "$base"
+          echo "number=$major.$((10#$minor + 1)).0" >> "$GITHUB_OUTPUT"
+
+  desktop:
+    needs: version
+    if: needs.version.outputs.number != ''
+    uses: ./.github/workflows/desktop.yml
+    with:
+      version: ${{ needs.version.outputs.number }}
+
+  publish:
+    needs: [version, desktop]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: desktop-*
+          merge-multiple: true
+          path: assets
+      - name: Verify packages and publish the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.version.outputs.number }}
+        working-directory: assets
+        run: |
+          set -euo pipefail
+          files=(
+            codex-auth-gui-windows-x64{.exe,-setup.exe,.msi}
+            codex-auth-gui-linux-x64{,.AppImage,.deb,.rpm}
+            codex-auth-gui-macos-{arm64,x64}{,.dmg}
+          )
+          for file in "${files[@]}"; do test -s "$file"; done
+          sha256sum "${files[@]}" > SHA256SUMS
+
+          tag="v$VERSION"
+          check_main() {
+            status="$(gh api "repos/$GH_REPO/compare/$GITHUB_SHA...main" --jq .status)"
+            if [[ "$status" != identical && "$status" != ahead ]]; then
+              echo "This commit is no longer on main."
+              exit 0
+            fi
+          }
+          check_main
+          draft="$(gh release view "$tag" --json isDraft,targetCommitish \
+            --jq 'if .isDraft then .targetCommitish else "published" end' 2>/dev/null || true)"
+          notes=()
+          case "$draft" in
+            published) exit 0 ;;
+            '') gh release create "$tag" --target "$GITHUB_SHA" --draft \
+                  --title "Codex Auth GUI $VERSION" --generate-notes ;;
+            "$GITHUB_SHA") ;;
+            *)
+              # A previous run stopped during upload. Refresh its notes and all packages.
+              gh api --method POST "repos/$GH_REPO/releases/generate-notes" \
+                -f "tag_name=$tag" -f "target_commitish=$GITHUB_SHA" --jq .body > notes.md
+              notes=(--notes-file notes.md)
+              ;;
+          esac
+          gh release upload "$tag" "${files[@]}" SHA256SUMS --clobber
+          check_main
+          gh release edit "$tag" --target "$GITHUB_SHA" --draft=false --latest "${notes[@]}"

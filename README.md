@@ -16,7 +16,7 @@ The app does not manage auth files itself. It shells out to the installed `codex
 - Status and usage mode via `codex-auth status`
 - Account switching via `codex-auth switch <query>`
 - Account switching with a full Codex GUI stop and relaunch
-- Codex GUI stop and launch controls (Windows, macOS, and Linux desktop)
+- Codex GUI stop, launch, and restart controls (Windows, macOS, and Linux desktop)
 - Browser login and device auth login via `codex-auth login`
 - File, CPA, and purge imports via `codex-auth import ...`
 - Removal flows via `codex-auth remove ...`
@@ -85,6 +85,19 @@ Create a desktop build:
 ```powershell
 npm run tauri:build
 ```
+
+## Releases
+
+Each push to `main` queues a GitHub Actions release. The workflow reads both
+legacy `app-v` and current `v` tags and increments the minor version
+(for example, `app-v0.3.2` → `v0.4.0` → `v0.5.0`). It sets the Tauri version
+at build time without committing version changes. Rerunning an already
+tagged commit skips publication.
+
+After all builds pass, the workflow publishes Windows x64, Linux x64,
+and macOS Intel and Apple Silicon packages with SHA256SUMS and generated
+release notes. Pull requests and manual runs of **Desktop builds** produce
+artifacts only. To retry a release, rerun **Publish Codex Auth GUI** on `main`.
 
 ## Notes
 

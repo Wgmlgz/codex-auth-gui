@@ -1,0 +1,101 @@
+name: Desktop builds
+
+on:
+  pull_request:
+  workflow_dispatch:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+            target: x86_64-pc-windows-msvc
+            bundles: nsis,msi
+          - os: ubuntu-22.04
+            platform: linux-x64
+            target: x86_64-unknown-linux-gnu
+            bundles: appimage,deb,rpm
+          - os: macos-15
+            platform: macos-arm64
+            target: aarch64-apple-darwin
+            bundles: dmg
+          - os: macos-15
+            platform: macos-x64
+            target: x86_64-apple-darwin
+            bundles: dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Install Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev rpm
+
+      - run: npm ci
+      - run: npm run lint
+
+      - name: Build and collect desktop packages
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          TARGET: ${{ matrix.target }}
+          BUNDLES: ${{ matrix.bundles }}
+          PLATFORM: ${{ matrix.platform }}
+        run: |
+          set -euo pipefail
+          args=(--target "$TARGET" --bundles "$BUNDLES")
+          if [[ -n "$VERSION" ]]; then
+            printf '{"version":"%s"}\n' "$VERSION" > release-config.json
+            args+=(--config release-config.json)
+          fi
+          npm run tauri:build -- "${args[@]}"
+
+          out="src-tauri/target/$TARGET/release"
+          prefix="assets/codex-auth-gui-$PLATFORM"
+          mkdir assets
+          case "$RUNNER_OS" in
+            Windows)
+              cp "$out"/bundle/nsis/*.exe "$prefix-setup.exe"
+              cp "$out"/bundle/msi/*.msi "$prefix.msi"
+              cp "$out/codex-auth-gui.exe" "$prefix.exe"
+              ;;
+            Linux)
+              cp "$out"/bundle/appimage/*.AppImage "$prefix.AppImage"
+              cp "$out"/bundle/deb/*.deb "$prefix.deb"
+              cp "$out"/bundle/rpm/*.rpm "$prefix.rpm"
+              cp "$out/codex-auth-gui" "$prefix"
+              ;;
+            macOS)
+              cp "$out"/bundle/dmg/*.dmg "$prefix.dmg"
+              cp "$out/codex-auth-gui" "$prefix"
+              ;;
+          esac
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: desktop-${{ matrix.platform }}
+          path: assets/*
+          if-no-files-found: error
+          overwrite: true

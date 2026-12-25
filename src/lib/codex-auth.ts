@@ -70,24 +70,20 @@ export async function getCliOverview(
 
 export async function switchAccount(
   selector: string,
-  refreshMode: RefreshMode = 'default',
   options?: CliOptions,
 ) {
   return invoke<CliCommandResult>('switch_account', {
     accountId: selector,
-    refreshMode: refreshMode === 'default' ? null : refreshMode,
     cliPath: normalizedCliPath(options),
   })
 }
 
 export async function switchAccountAndRelaunch(
   selector: string,
-  refreshMode: RefreshMode = 'default',
   options?: CliOptions,
 ) {
   return invoke<CliCommandResult>('switch_account_and_relaunch', {
     accountId: selector,
-    refreshMode: refreshMode === 'default' ? null : refreshMode,
     cliPath: normalizedCliPath(options),
   })
 }
@@ -98,6 +94,11 @@ export async function stopCodexGui() {
 
 export async function startCodexGui() {
   return invoke<void>('start_codex_gui')
+}
+
+export async function restartCodexGui() {
+  await stopCodexGui()
+  await startCodexGui()
 }
 
 export async function openRepository() {

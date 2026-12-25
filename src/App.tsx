@@ -7,6 +7,7 @@ import {
   Play,
   Power,
   RefreshCw,
+  RotateCw,
   ShieldCheck,
   TerminalSquare,
   Trash2,
@@ -27,6 +28,7 @@ import {
   getCliOverview,
   openRepository,
   removeAccounts,
+  restartCodexGui,
   runImport,
   runRawCommand,
   startLogin,
@@ -280,7 +282,7 @@ function App() {
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-1.5">
+          <div className="grid grid-cols-[1fr_1fr_0.8fr_auto] gap-1.5">
             <MetricTile label="5h" value={currentUsage5h} wrapValue />
             <MetricTile label="Weekly" value={currentUsageWeekly} wrapValue />
             <MetricTile
@@ -288,6 +290,9 @@ function App() {
               value={overviewQuery.data?.status.usageMode ?? 'unknown'}
             />
             <MetricTile label="Accounts" value={String(accounts.length)} />
+          </div>
+
+          <div className="grid grid-cols-3 gap-1.5">
             <Button size="sm" variant="outline" className="h-full min-h-12 flex-col gap-0.5 text-[10px]" disabled={!!busyAction} onClick={() => void performAppAction('stop-codex', 'Stopping Codex GUI', stopCodexGui)}>
               <Power className="size-4" />
               Stop Codex
@@ -295,6 +300,10 @@ function App() {
             <Button size="sm" variant="outline" className="h-full min-h-12 flex-col gap-0.5 text-[10px]" disabled={!!busyAction} onClick={() => void performAppAction('start-codex', 'Launching Codex GUI', startCodexGui)}>
               <Play className="size-4" />
               Launch Codex
+            </Button>
+            <Button size="sm" variant="outline" className="h-full min-h-12 flex-col gap-0.5 text-[10px]" disabled={!!busyAction} onClick={() => void performAppAction('restart-codex', 'Restarting Codex GUI', restartCodexGui)}>
+              <RotateCw className="size-4" />
+              Restart Codex
             </Button>
           </div>
 
@@ -406,7 +415,7 @@ function App() {
                         void performCommand(
                           `switch:${account.selector}`,
                           `Switching to ${account.label}`,
-                          () => switchAccount(account.selector, refreshMode, cliOptions),
+                          () => switchAccount(account.selector, cliOptions),
                           { successMessage: `Switched to ${account.label}.` },
                         )
                       }
@@ -414,7 +423,7 @@ function App() {
                         void performCommand(
                           `relaunch:${account.selector}`,
                           `Switching to ${account.label} and relaunching Codex`,
-                          () => switchAccountAndRelaunch(account.selector, refreshMode, cliOptions),
+                          () => switchAccountAndRelaunch(account.selector, cliOptions),
                           { successMessage: `Switched to ${account.label} and relaunched Codex.` },
                         )
                       }
